@@ -170,188 +170,95 @@ final class FlashMoEEngine: @unchecked Sendable {
     // MARK: - Generation
 
     /// Generate tokens from a prompt, returning an AsyncStream of tokens.
-    /// Thread-safe: if the engine is already generating on another call,
-    /// the returned stream finishes immediately (no tokens, no crash).
+    /// The stream yields tokens as they are produced by the C engine (true
+    /// streaming). The caller (APIServer) cancels any in-flight generation
+    /// first via `cancelGeneration()`.
     func generate(prompt: String, maxTokens: Int = 200) -> AsyncStream<GenerationToken> {
         AsyncStream { continuation in
-            // Fast-path exclusive lock. The underlying C engine shares a single
-            // FlashMoEContext; two concurrent generate() calls would scribble
-            // KV cache / hidden buffers and crash.
-            guard engineLock.try() else {
-                continuation.finish()
-                return
-            }
-            defer { engineLock.unlock() }
-
-            guard let ctx = context, state == .ready || state == .generating else {
-                continuation.finish()
-                return
-            }
-
-            DispatchQueue.main.async {
-                self.state = .generating
-                self.tokensGenerated = 0
-                self.tokensPerSecond = 0
-                self.isGenerating = true
-            }
-
-            // Set up cancellation
-            nonisolated(unsafe) let ctxForCancel = ctx
-            continuation.onTermination = { @Sendable _ in
-                flashmoe_cancel(ctxForCancel)
-            }
-
-            // Run blocking C call synchronously on the caller thread (we are
-            // already serialized by the lock; the DispatchQueue below is a
-            // historical detail that can be revisited).
-            let userDataPtr = Unmanaged.passRetained(
-                TokenCallbackContext(continuation: continuation, engine: self)
-            ).toOpaque()
-
-            _ = flashmoe_generate(
-                ctx,
-                prompt,
-                Int32(maxTokens),
-                { tokenText, tokenId, tokensGenerated, tokensPerSecond, userData -> Int32 in
-                    guard let userData else { return 1 }
-                    let context = Unmanaged<TokenCallbackContext>.fromOpaque(userData)
-                        .takeUnretainedValue()
-
-                    guard let text = tokenText else { return 0 }
-                    let token = GenerationToken(
-                        text: String(cString: text),
-                        tokenId: Int(tokenId),
-                        tokensGenerated: Int(tokensGenerated),
-                        tokensPerSecond: tokensPerSecond
-                    )
-
-                    if let engine = context.engine {
-                        DispatchQueue.main.async {
-                            engine.tokensGenerated = Int(tokensGenerated)
-                            engine.tokensPerSecond = tokensPerSecond
-                        }
-                    }
-
-                    context.continuation.yield(token)
-                    return 0
-                },
-                userDataPtr
-            )
-
-            Unmanaged<TokenCallbackContext>.fromOpaque(userDataPtr).release()
-
-            var stats = FlashMoEStats()
-            flashmoe_get_stats(ctx, &stats)
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.timeToFirstToken = stats.ttft_ms
-                self.tokensPerSecond = stats.tokens_per_second
-                self.tokensGenerated = Int(stats.tokens_generated)
-                self.totalTokensServed += Int64(stats.tokens_generated)
-                self.apiRequestsServed += 1
-                self.state = .ready
-                self.isGenerating = false
-            }
-
-            continuation.finish()
-        }
-    }
-
-    /// Generate continuation — reuses KV cache from previous turns.
-    /// Thread-safe: returns an empty (finished) stream if the engine is busy.
-    func generateContinuation(userMessage: String, maxTokens: Int = 200) -> AsyncStream<GenerationToken> {
-        AsyncStream { continuation in
-            guard engineLock.try() else {
-                continuation.finish()
-                return
-            }
-            defer { engineLock.unlock() }
-
-            guard let ctx = context, state == .ready || state == .generating else {
-                continuation.finish()
-                return
-            }
-
-            DispatchQueue.main.async {
-                self.state = .generating
-                self.tokensGenerated = 0
-                self.tokensPerSecond = 0
-                self.isGenerating = true
-            }
-
-            nonisolated(unsafe) let ctxForCancel = ctx
-            continuation.onTermination = { @Sendable _ in
-                flashmoe_cancel(ctxForCancel)
-            }
-
-            let userDataPtr = Unmanaged.passRetained(
-                TokenCallbackContext(continuation: continuation, engine: self)
-            ).toOpaque()
-
-            let result = flashmoe_generate_continuation(
-                ctx,
-                userMessage,
-                Int32(maxTokens),
-                { tokenText, tokenId, tokensGenerated, tokensPerSecond, userData -> Int32 in
-                    guard let userData else { return 1 }
-                    let context = Unmanaged<TokenCallbackContext>.fromOpaque(userData)
-                        .takeUnretainedValue()
-
-                    guard let text = tokenText else { return 0 }
-                    let token = GenerationToken(
-                        text: String(cString: text),
-                        tokenId: Int(tokenId),
-                        tokensGenerated: Int(tokensGenerated),
-                        tokensPerSecond: tokensPerSecond
-                    )
-
-                    if let engine = context.engine {
-                        DispatchQueue.main.async {
-                            engine.tokensGenerated = Int(tokensGenerated)
-                            engine.tokensPerSecond = tokensPerSecond
-                        }
-                    }
-
-                    context.continuation.yield(token)
-                    return 0
-                },
-                userDataPtr
-            )
-
-            Unmanaged<TokenCallbackContext>.fromOpaque(userDataPtr).release()
-
-            if result == -2 {
-                DispatchQueue.main.async { [weak self] in
-                    self?.state = .ready
-                    self?.isGenerating = false
+            // Run the blocking C call on a background thread so the
+            // AsyncStream closure returns immediately. The GCDWebServer
+            // streaming response can then consume tokens from the stream
+            // as they arrive, achieving true SSE streaming.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
                 }
+
+                engineLock.lock()
+                defer { engineLock.unlock() }
+
+                guard let ctx = context, state == .ready || state == .generating else {
+                    continuation.finish()
+                    return
+                }
+
+                DispatchQueue.main.async {
+                    self.state = .generating
+                    self.tokensGenerated = 0
+                    self.tokensPerSecond = 0
+                    self.isGenerating = true
+                }
+
+                // Set up cancellation
+                nonisolated(unsafe) let ctxForCancel = ctx
+                continuation.onTermination = { @Sendable _ in
+                    flashmoe_cancel(ctxForCancel)
+                }
+
+                let userDataPtr = Unmanaged.passRetained(
+                    TokenCallbackContext(continuation: continuation, engine: self)
+                ).toOpaque()
+
+                _ = flashmoe_generate(
+                    ctx,
+                    prompt,
+                    Int32(maxTokens),
+                    { tokenText, tokenId, tokensGenerated, tokensPerSecond, userData -> Int32 in
+                        guard let userData else { return 1 }
+                        let context = Unmanaged<TokenCallbackContext>.fromOpaque(userData)
+                            .takeUnretainedValue()
+
+                        guard let text = tokenText else { return 0 }
+                        let token = GenerationToken(
+                            text: String(cString: text),
+                            tokenId: Int(tokenId),
+                            tokensGenerated: Int(tokensGenerated),
+                            tokensPerSecond: tokensPerSecond
+                        )
+
+                        if let engine = context.engine {
+                            DispatchQueue.main.async {
+                                engine.tokensGenerated = Int(tokensGenerated)
+                                engine.tokensPerSecond = tokensPerSecond
+                            }
+                        }
+
+                        context.continuation.yield(token)
+                        return 0
+                    },
+                    userDataPtr
+                )
+
+                Unmanaged<TokenCallbackContext>.fromOpaque(userDataPtr).release()
+
+                var stats = FlashMoEStats()
+                flashmoe_get_stats(ctx, &stats)
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.timeToFirstToken = stats.ttft_ms
+                    self.tokensPerSecond = stats.tokens_per_second
+                    self.tokensGenerated = Int(stats.tokens_generated)
+                    self.totalTokensServed += Int64(stats.tokens_generated)
+                    self.apiRequestsServed += 1
+                    self.state = .ready
+                    self.isGenerating = false
+                }
+
                 continuation.finish()
-                return
             }
-
-            var stats = FlashMoEStats()
-            flashmoe_get_stats(ctx, &stats)
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.timeToFirstToken = stats.ttft_ms
-                self.tokensPerSecond = stats.tokens_per_second
-                self.tokensGenerated = Int(stats.tokens_generated)
-                self.totalTokensServed += Int64(stats.tokens_generated)
-                self.apiRequestsServed += 1
-                self.state = .ready
-                self.isGenerating = false
-            }
-
-            continuation.finish()
         }
-    }
-
-    /// Whether the engine has conversation state that can be continued
-    var canContinue: Bool {
-        guard let ctx = context else { return false }
-        return flashmoe_turn_count(ctx) > 0
     }
 
     /// Cancel an in-progress generation (idempotent and thread-safe).
@@ -362,12 +269,13 @@ final class FlashMoEEngine: @unchecked Sendable {
         flashmoe_cancel(ctx)
     }
 
-    /// Reset conversation state (KV cache, attention state).
-    func reset() {
-        engineLock.lock()
-        defer { engineLock.unlock() }
+    /// Cancel generation without acquiring the engine lock.
+    /// Safe because flashmoe_cancel is just an atomic store, and
+    /// context is set once in loadModel() and never mutated afterwards.
+    /// Used by APIServer to auto-cancel old requests when a new one arrives.
+    func cancelGeneration() {
         guard let ctx = context else { return }
-        flashmoe_reset(ctx)
+        flashmoe_cancel(ctx)
     }
 
     // MARK: - Model Validation

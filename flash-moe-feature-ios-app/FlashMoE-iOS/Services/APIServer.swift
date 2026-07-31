@@ -18,9 +18,6 @@ final class APIServer: @unchecked Sendable {
     private let apiKey = "123456"
     private let exposedModelID = "123456"
 
-    // Concurrency gate: the engine is single-threaded; only one caller at a time.
-    private let requestSemaphore = DispatchSemaphore(value: 1)
-
     private(set) var isRunning = false
     private(set) var boundURL: String?
 
@@ -91,7 +88,7 @@ final class APIServer: @unchecked Sendable {
                 }
 
                 // Engine readiness check
-                guard engine.state == .ready else {
+                guard engine.state == .ready || engine.state == .generating else {
                     completion(self.errorResponse(
                         statusCode: 503,
                         message: "No model loaded. Load one from the app first."
@@ -117,40 +114,23 @@ final class APIServer: @unchecked Sendable {
                     return
                 }
 
-                let stream = json["stream"] as? Bool ?? false
                 let maxTokens = json["max_tokens"] as? Int ?? 2048
 
-                // Engine concurrency gate
-                guard self.requestSemaphore.wait(timeout: .now() + 0.3) == .success else {
-                    completion(self.errorResponse(
-                        statusCode: 429,
-                        message: "Engine is busy — only one request at a time."
-                    ))
-                    return
-                }
+                // Auto-cancel any in-progress request.
+                engine.cancelGeneration()
 
                 // Build prompt from messages (Qwen chat template).
                 let prompt = Self.buildQwenPrompt(from: messages)
 
-                // Dispatch inference off the GCDWebServer thread.
-                DispatchQueue.global(qos: .userInitiated).async { [weak self, weak engine] in
-                    defer { self?.requestSemaphore.signal() }
-                    guard let self, let engine else { return }
-
-                    if stream {
-                        completion(self.streamingResponse(
-                            prompt: prompt,
-                            maxTokens: maxTokens,
-                            engine: engine
-                        ))
-                    } else {
-                        completion(self.nonStreamingResponse(
-                            prompt: prompt,
-                            maxTokens: maxTokens,
-                            engine: engine
-                        ))
-                    }
-                }
+                // The engine's generate() dispatches the blocking C call to a
+                // background thread internally, so this call returns immediately.
+                // completion() is called on the GCDWebServer thread, which is
+                // fine because GCDWebServerStreamedResponse is designed for it.
+                completion(self.streamingResponse(
+                    prompt: prompt,
+                    maxTokens: maxTokens,
+                    engine: engine
+                ))
             }
         )
 
@@ -346,61 +326,6 @@ final class APIServer: @unchecked Sendable {
         } catch {
             return nil
         }
-    }
-
-    // MARK: - Non-streaming response
-
-    private func nonStreamingResponse(
-        prompt: String,
-        maxTokens: Int,
-        engine: FlashMoEEngine
-    ) -> GCDWebServerResponse {
-        let actualName = engine.modelInfo?.name ?? ""
-        let requestID = "chatcmpl-\(UUID().uuidString)"
-        let created = Int(Date().timeIntervalSince1970)
-
-        let stream = engine.generate(prompt: prompt, maxTokens: maxTokens)
-
-        // Collect tokens synchronously (running on a background thread).
-        let sema = DispatchSemaphore(value: 0)
-        var fullText = ""
-        var tokenCount = 0
-
-        Task {
-            for await token in stream {
-                let clean = token.text
-                    .replacingOccurrences(of: "<|im_end|>", with: "")
-                    .replacingOccurrences(of: "<|im_start|>", with: "")
-                    .replacingOccurrences(of: "<|endoftext|>", with: "")
-                fullText += clean
-                tokenCount += 1
-            }
-            sema.signal()
-        }
-        sema.wait()
-
-        let body: [String: Any] = [
-            "id": requestID,
-            "object": "chat.completion",
-            "created": created,
-            "model": exposedModelID,
-            "actual_model": actualName,
-            "choices": [[
-                "index": 0,
-                "message": [
-                    "role": "assistant",
-                    "content": fullText
-                ],
-                "finish_reason": "stop"
-            ]],
-            "usage": [
-                "completion_tokens": tokenCount,
-                "total_tokens": tokenCount
-            ]
-        ]
-
-        return GCDWebServerDataResponse(jsonObject: body)
-            ?? GCDWebServerDataResponse(text: "{}")!
     }
 
     // MARK: - IP detection
